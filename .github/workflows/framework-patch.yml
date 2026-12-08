@@ -295,14 +295,114 @@ jobs:
           cp framework.jar out/framework-patched.jar
           zip -q -0 -u out/framework-patched.jar "$DEX_NAME"
 
-          # Verify the jar and that the hook landed in the packed dex
-          unzip -tq out/framework-patched.jar
-          mkdir verify && unzip -q out/framework-patched.jar "$DEX_NAME" -d verify
-          baksmali d -a "$API_LEVEL" "verify/$DEX_NAME" -o verify/smali
-          grep -c 'PixelPropsUtils;->setProps' verify/smali/android/app/Instrumentation.smali
-
           ls -l out/framework-patched.jar
           sha256sum out/framework.jar out/framework-patched.jar 2>/dev/null || sha256sum out/framework-patched.jar
+
+      - name: Verify patched jar before handing it off
+        run: |
+          cd work
+          mkdir -p verify/report
+          REPORT=verify/report/verify.txt
+          : > "$REPORT"
+          fail=0
+
+          echo "== 1. Zip integrity ==" | tee -a "$REPORT"
+          if unzip -tq out/framework-patched.jar >> "$REPORT" 2>&1; then
+            echo "OK: zip passes integrity test" | tee -a "$REPORT"
+          else
+            echo "FAIL: framework-patched.jar failed unzip -t" | tee -a "$REPORT"; fail=1
+          fi
+
+          echo | tee -a "$REPORT"
+          echo "== 2. Dex file list: original vs patched ==" | tee -a "$REPORT"
+          unzip -Z1 framework.jar | grep '^classes.*\.dex$' | sort > verify/dex_before.txt
+          unzip -Z1 out/framework-patched.jar | grep '^classes.*\.dex$' | sort > verify/dex_after.txt
+          diff -u verify/dex_before.txt verify/dex_after.txt | tee -a "$REPORT" || true
+          if [ "$(md5sum < verify/dex_before.txt)" != "$(md5sum < verify/dex_after.txt)" ]; then
+            echo "FAIL: dex file list changed (should be identical, only $DEX_NAME's content differs)" | tee -a "$REPORT"
+            fail=1
+          else
+            echo "OK: same set of dex files as the original jar" | tee -a "$REPORT"
+          fi
+
+          echo | tee -a "$REPORT"
+          echo "== 3. Re-extract and re-disassemble the patched dex standalone ==" | tee -a "$REPORT"
+          mkdir -p verify/extracted
+          unzip -q out/framework-patched.jar "$DEX_NAME" -d verify/extracted
+          if baksmali d -a "$API_LEVEL" "verify/extracted/$DEX_NAME" -o verify/smali_recheck >> "$REPORT" 2>&1; then
+            echo "OK: patched dex disassembles cleanly on its own" | tee -a "$REPORT"
+          else
+            echo "FAIL: baksmali could not cleanly re-disassemble the patched dex" | tee -a "$REPORT"
+            fail=1
+          fi
+
+          echo | tee -a "$REPORT"
+          echo "== 4. Duplicate class check across all dex files in the patched jar ==" | tee -a "$REPORT"
+          mkdir -p verify/alldex
+          cd verify/alldex
+          unzip -q ../../out/framework-patched.jar 'classes*.dex'
+          : > ../all_classes.txt
+          for d in classes*.dex; do
+            baksmali list classes "$d" >> ../all_classes.txt
+          done
+          cd ../..
+          dupes=$(sort verify/all_classes.txt | uniq -d)
+          if [ -n "$dupes" ]; then
+            echo "FAIL: duplicate class definitions across dex files:" | tee -a "$REPORT"
+            echo "$dupes" | tee -a "$REPORT"
+            fail=1
+          else
+            echo "OK: no duplicate classes across dex files" | tee -a "$REPORT"
+          fi
+
+          echo | tee -a "$REPORT"
+          echo "== 5. PixelPropsUtils present exactly once ==" | tee -a "$REPORT"
+          count=$(grep -c '^Lcom/android/internal/util/PixelPropsUtils;$' verify/all_classes.txt || true)
+          echo "count = $count" | tee -a "$REPORT"
+          [ "$count" = "1" ] || { echo "FAIL: expected exactly 1, got $count"; fail=1; } >> "$REPORT"
+
+          echo | tee -a "$REPORT"
+          echo "== 6. Hook review: full newApplication method bodies ==" | tee -a "$REPORT"
+          INSTR=verify/smali_recheck/android/app/Instrumentation.smali
+          if [ -f "$INSTR" ]; then
+            for sig in \
+              'newApplication(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Context;)Landroid/app/Application;' \
+              'newApplication(Ljava/lang/Class;Landroid/content/Context;)Landroid/app/Application;'
+            do
+              echo "--- $sig ---" | tee -a "$REPORT"
+              awk -v sig="$sig" '
+                index($0, sig) { found=1 }
+                found { print }
+                found && /\.end method/ { exit }
+              ' "$INSTR" | tee -a "$REPORT"
+              hits=$(awk -v sig="$sig" '
+                index($0, sig) { found=1 }
+                found { print }
+                found && /\.end method/ { exit }
+              ' "$INSTR" | grep -c 'PixelPropsUtils;->setProps')
+              if [ "$hits" = "1" ]; then
+                echo "OK: exactly one setProps call in this method" | tee -a "$REPORT"
+              else
+                echo "FAIL: expected exactly 1 setProps call in this method, found $hits" | tee -a "$REPORT"
+                fail=1
+              fi
+              echo | tee -a "$REPORT"
+            done
+          else
+            echo "FAIL: Instrumentation.smali not found in recheck output" | tee -a "$REPORT"
+            fail=1
+          fi
+
+          echo "== Summary ==" | tee -a "$REPORT"
+          if [ "$fail" = "0" ]; then
+            echo "ALL CHECKS PASSED. This does not prove the device will boot cleanly," | tee -a "$REPORT"
+            echo "only that the jar is structurally sound and the hook looks correct." | tee -a "$REPORT"
+          else
+            echo "ONE OR MORE CHECKS FAILED. Read above before flashing this jar." | tee -a "$REPORT"
+          fi
+
+          cat "$REPORT"
+          echo "fail=$fail" >> "$GITHUB_ENV"
 
       - name: Upload patched jar
         uses: actions/upload-artifact@v4
@@ -310,3 +410,16 @@ jobs:
           name: framework-patched
           path: work/out/framework-patched.jar
           if-no-files-found: error
+
+      - name: Upload verification report
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-report
+          path: work/verify/report/verify.txt
+          if-no-files-found: warn
+
+      - name: Fail the run if verification found problems
+        if: ${{ env.fail != '0' }}
+        run: |
+          echo "::error::Verification found problems — read the verify-report artifact before flashing framework-patched.jar"
+          exit 1
