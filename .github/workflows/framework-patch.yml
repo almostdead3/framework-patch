@@ -52,6 +52,11 @@ on:
         required: true
         default: "30"
         type: string
+      block_key_attestation:
+        description: "Also add AttestationHooks: block hardware key attestation for GMS/Play Store (experimental)"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -281,16 +286,151 @@ jobs:
           print("PixelPropsUtils.smali written")
           PY
 
+      - name: Create AttestationHooks.smali
+        if: ${{ inputs.block_key_attestation }}
+        run: |
+          cd work
+          mkdir -p smali_out/com/android/internal/util
+          cat > smali_out/com/android/internal/util/AttestationHooks.smali <<'EOF'
+          .class public final Lcom/android/internal/util/AttestationHooks;
+          .super Ljava/lang/Object;
+          .source "AttestationHooks.java"
+
+          # Blocks hardware key attestation for GMS's DroidGuard (SafetyNet/Play
+          # Integrity) checks and for the Play Store itself, so GMS falls back to a
+          # software/basic attestation path that the PixelPropsUtils Build-field
+          # spoof can satisfy, instead of a real hardware attestation chain tied to
+          # this device's actual (unlocked-bootloader) key, which cannot be forged.
+
+          .field private static volatile sIsGms:Z
+          .field private static volatile sIsFinsky:Z
+
+          .method static constructor <clinit>()V
+              .locals 1
+              const/4 v0, 0x0
+              sput-boolean v0, Lcom/android/internal/util/AttestationHooks;->sIsGms:Z
+              sput-boolean v0, Lcom/android/internal/util/AttestationHooks;->sIsFinsky:Z
+              return-void
+          .end method
+
+          .method public constructor <init>()V
+              .locals 0
+              invoke-direct {p0}, Ljava/lang/Object;-><init>()V
+              return-void
+          .end method
+
+          .method public static initApplicationBeforeOnCreate(Landroid/app/Application;)V
+              .locals 3
+
+              invoke-virtual {p0}, Landroid/app/Application;->getPackageName()Ljava/lang/String;
+              move-result-object v0
+
+              const-string v1, "com.google.android.gms"
+              invoke-virtual {v1, v0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+              move-result v2
+              if-eqz v2, :cond_finsky
+
+              invoke-static {}, Landroid/app/Application;->getProcessName()Ljava/lang/String;
+              move-result-object v0
+              const-string v1, "com.google.android.gms.unstable"
+              invoke-virtual {v1, v0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+              move-result v2
+              if-eqz v2, :cond_finsky
+              const/4 v2, 0x1
+              sput-boolean v2, Lcom/android/internal/util/AttestationHooks;->sIsGms:Z
+
+              :cond_finsky
+              invoke-virtual {p0}, Landroid/app/Application;->getPackageName()Ljava/lang/String;
+              move-result-object v0
+              const-string v1, "com.android.vending"
+              invoke-virtual {v1, v0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+              move-result v2
+              if-eqz v2, :cond_end
+              const/4 v2, 0x1
+              sput-boolean v2, Lcom/android/internal/util/AttestationHooks;->sIsFinsky:Z
+
+              :cond_end
+              return-void
+          .end method
+
+          .method private static isCallerSafetyNet()Z
+              .locals 5
+
+              sget-boolean v0, Lcom/android/internal/util/AttestationHooks;->sIsGms:Z
+              if-nez v0, :cond_check
+              const/4 v0, 0x0
+              return v0
+
+              :cond_check
+              invoke-static {}, Ljava/lang/Thread;->currentThread()Ljava/lang/Thread;
+              move-result-object v0
+              invoke-virtual {v0}, Ljava/lang/Thread;->getStackTrace()[Ljava/lang/StackTraceElement;
+              move-result-object v0
+
+              array-length v1, v0
+              const/4 v2, 0x0
+
+              :loop_start
+              if-ge v2, v1, :loop_not_found
+
+              aget-object v3, v0, v2
+              invoke-virtual {v3}, Ljava/lang/StackTraceElement;->getClassName()Ljava/lang/String;
+              move-result-object v3
+              const-string v4, "DroidGuard"
+              invoke-virtual {v3, v4}, Ljava/lang/String;->contains(Ljava/lang/CharSequence;)Z
+              move-result v3
+              if-eqz v3, :loop_next
+
+              const/4 v0, 0x1
+              return v0
+
+              :loop_next
+              add-int/lit8 v2, v2, 0x1
+              goto :loop_start
+
+              :loop_not_found
+              const/4 v0, 0x0
+              return v0
+          .end method
+
+          .method public static onEngineGetCertificateChain()V
+              .locals 1
+
+              invoke-static {}, Lcom/android/internal/util/AttestationHooks;->isCallerSafetyNet()Z
+              move-result v0
+              if-nez v0, :cond_block
+
+              sget-boolean v0, Lcom/android/internal/util/AttestationHooks;->sIsFinsky:Z
+              if-eqz v0, :cond_allow
+
+              :cond_block
+              new-instance v0, Ljava/lang/UnsupportedOperationException;
+              invoke-direct {v0}, Ljava/lang/UnsupportedOperationException;-><init>()V
+              throw v0
+
+              :cond_allow
+              return-void
+          .end method
+          EOF
+          echo "AttestationHooks.smali written"
+
       - name: Hook Instrumentation.newApplication
         run: |
           cd work
           python3 - smali_out/android/app/Instrumentation.smali <<'PY'
-          import re, sys
+          import os, re, sys
 
           path = sys.argv[1]
           src = open(path, encoding="utf-8").read()
 
-          CALL = "    invoke-static {%s}, Lcom/android/internal/util/PixelPropsUtils;->setProps(Landroid/content/Context;)V\n"
+          # Only add the AttestationHooks call if that class was created this run
+          # (gated on the block_key_attestation input in the previous step).
+          have_attestation = os.path.exists(
+              "smali_out/com/android/internal/util/AttestationHooks.smali"
+          )
+
+          PROPS_CALL = "    invoke-static {%s}, Lcom/android/internal/util/PixelPropsUtils;->setProps(Landroid/content/Context;)V\n"
+          ATTEST_CALL = "    invoke-static {%s}, Lcom/android/internal/util/AttestationHooks;->initApplicationBeforeOnCreate(Landroid/app/Application;)V\n"
 
           targets = [
               "newApplication(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Context;)Landroid/app/Application;",
@@ -308,22 +448,100 @@ jobs:
                   print("  = already patched: " + sig)
                   patched += 1
                   continue
+              # invoke-virtual {APPREG, CTXREG}, Landroid/app/Application;->attach(Landroid/content/Context;)V
               am = re.search(
-                  r"[ \t]*invoke-virtual \{[^,}]+,\s*([vp]\d+)\},\s*Landroid/app/Application;->attach\(Landroid/content/Context;\)V\n",
+                  r"[ \t]*invoke-virtual \{([vp]\d+),\s*([vp]\d+)\},\s*Landroid/app/Application;->attach\(Landroid/content/Context;\)V\n",
                   body,
               )
               if not am:
                   print("  ! attach() call not found in: " + sig)
                   continue
-              new_body = body[: am.end()] + CALL % am.group(1) + body[am.end():]
+              app_reg, ctx_reg = am.group(1), am.group(2)
+              insertion = ""
+              if have_attestation:
+                  insertion += ATTEST_CALL % app_reg
+              insertion += PROPS_CALL % ctx_reg
+              new_body = body[: am.end()] + insertion + body[am.end():]
               src = src.replace(body, new_body, 1)
               patched += 1
-              print("  + hooked: " + sig + "  (context register " + am.group(1) + ")")
+              note = " + AttestationHooks" if have_attestation else ""
+              print("  + hooked: " + sig + "  (app=" + app_reg + " ctx=" + ctx_reg + note + ")")
 
           if patched == 0:
               sys.exit("No hook could be inserted; Instrumentation.smali needs manual review.")
 
           open(path, "w", encoding="utf-8").write(src)
+          PY
+
+      - name: Locate AndroidKeyStoreSpi and hook engineGetCertificateChain
+        if: ${{ inputs.block_key_attestation }}
+        run: |
+          cd work
+          # Android 11 uses android.security.keystore.AndroidKeyStoreSpi; Android 12+
+          # (Keystore 2.0) uses android.security.keystore2.AndroidKeyStoreSpi. Search
+          # by class name only, across every classes*.dex, so either is found.
+          ATTEST_DEX=""
+          ATTEST_CLASS=""
+          for d in fw/classes*.dex; do
+            [ -e "$d" ] || continue
+            hit=$(baksmali list classes "$d" | grep -E '/AndroidKeyStoreSpi;$' | head -n1 || true)
+            if [ -n "$hit" ]; then
+              ATTEST_DEX="$d"
+              ATTEST_CLASS="$hit"
+              break
+            fi
+          done
+          [ -n "$ATTEST_DEX" ] || { echo "::error::No class named AndroidKeyStoreSpi found in any classes*.dex"; exit 1; }
+          echo "Found $ATTEST_CLASS in $ATTEST_DEX"
+
+          ATTEST_DEX_NAME="$(basename "$ATTEST_DEX")"
+          # Path inside a smali tree for this class, e.g. Landroid/.../Foo; -> android/.../Foo.smali
+          CLASS_REL_PATH="$(echo "$ATTEST_CLASS" | sed -e 's#^L##' -e 's#;$#.smali#')"
+
+          if [ "$ATTEST_DEX_NAME" = "$DEX_NAME" ]; then
+            echo "AndroidKeyStoreSpi is in the same dex as Instrumentation; reusing smali_out"
+            SMALI_DIR=smali_out
+            echo "ATTEST_SAME_DEX=1" >> "$GITHUB_ENV"
+          else
+            echo "AndroidKeyStoreSpi is in a different dex; disassembling it separately"
+            baksmali d -a "$API_LEVEL" "$ATTEST_DEX" -o smali_out2
+            SMALI_DIR=smali_out2
+            echo "ATTEST_SAME_DEX=0" >> "$GITHUB_ENV"
+          fi
+          echo "ATTEST_DEX_NAME=$ATTEST_DEX_NAME" >> "$GITHUB_ENV"
+          echo "ATTEST_SMALI_DIR=$SMALI_DIR" >> "$GITHUB_ENV"
+          echo "ATTEST_CLASS_REL_PATH=$CLASS_REL_PATH" >> "$GITHUB_ENV"
+
+          CLASS_FILE="$SMALI_DIR/$CLASS_REL_PATH"
+          [ -f "$CLASS_FILE" ] || { echo "::error::Expected smali file not found: $CLASS_FILE"; exit 1; }
+
+          python3 - "$CLASS_FILE" <<'PY'
+          import re, sys
+
+          path = sys.argv[1]
+          src = open(path, encoding="utf-8").read()
+
+          SIG = "engineGetCertificateChain(Ljava/lang/String;)[Ljava/security/cert/Certificate;"
+          CALL = "    invoke-static {}, Lcom/android/internal/util/AttestationHooks;->onEngineGetCertificateChain()V\n"
+
+          m = re.search(r"\.method [^\n]*" + re.escape(SIG) + r".*?\.end method", src, re.S)
+          if not m:
+              sys.exit("engineGetCertificateChain method not found in " + path)
+          body = m.group(0)
+
+          if "AttestationHooks;->onEngineGetCertificateChain" in body:
+              print("  = already patched")
+          else:
+              # Insert right after the .locals line, which is always the first
+              # statement of a smali method body, so this runs before any of the
+              # method's own code (including before it reads its parameters).
+              lm = re.search(r"\.locals \d+\n", body)
+              if not lm:
+                  sys.exit("No .locals line found in engineGetCertificateChain; needs manual review.")
+              new_body = body[: lm.end()] + "\n" + CALL + body[lm.end():]
+              src = src.replace(body, new_body, 1)
+              open(path, "w", encoding="utf-8").write(src)
+              print("  + hooked: engineGetCertificateChain in " + path)
           PY
 
       - name: Assemble dex and repack jar
@@ -336,6 +554,11 @@ jobs:
           mkdir -p out
           cp framework.jar out/framework-patched.jar
           zip -q -0 -u out/framework-patched.jar "$DEX_NAME"
+
+          if [ -n "$ATTEST_DEX_NAME" ] && [ "$ATTEST_SAME_DEX" = "0" ]; then
+            smali a -a "$API_LEVEL" smali_out2 -o "$ATTEST_DEX_NAME"
+            zip -q -0 -u out/framework-patched.jar "$ATTEST_DEX_NAME"
+          fi
 
           ls -l out/framework-patched.jar
           sha256sum out/framework.jar out/framework-patched.jar 2>/dev/null || sha256sum out/framework-patched.jar
@@ -368,14 +591,24 @@ jobs:
           fi
 
           echo | tee -a "$REPORT"
-          echo "== 3. Re-extract and re-disassemble the patched dex standalone ==" | tee -a "$REPORT"
+          echo "== 3. Re-extract and re-disassemble the patched dex(es) standalone ==" | tee -a "$REPORT"
           mkdir -p verify/extracted
           unzip -q out/framework-patched.jar "$DEX_NAME" -d verify/extracted
           if baksmali d -a "$API_LEVEL" "verify/extracted/$DEX_NAME" -o verify/smali_recheck >> "$REPORT" 2>&1; then
-            echo "OK: patched dex disassembles cleanly on its own" | tee -a "$REPORT"
+            echo "OK: patched dex ($DEX_NAME) disassembles cleanly on its own" | tee -a "$REPORT"
           else
-            echo "FAIL: baksmali could not cleanly re-disassemble the patched dex" | tee -a "$REPORT"
+            echo "FAIL: baksmali could not cleanly re-disassemble $DEX_NAME" | tee -a "$REPORT"
             fail=1
+          fi
+
+          if [ -n "$ATTEST_DEX_NAME" ] && [ "$ATTEST_SAME_DEX" = "0" ]; then
+            unzip -q out/framework-patched.jar "$ATTEST_DEX_NAME" -d verify/extracted
+            if baksmali d -a "$API_LEVEL" "verify/extracted/$ATTEST_DEX_NAME" -o verify/smali_recheck2 >> "$REPORT" 2>&1; then
+              echo "OK: patched dex ($ATTEST_DEX_NAME) disassembles cleanly on its own" | tee -a "$REPORT"
+            else
+              echo "FAIL: baksmali could not cleanly re-disassemble $ATTEST_DEX_NAME" | tee -a "$REPORT"
+              fail=1
+            fi
           fi
 
           echo | tee -a "$REPORT"
@@ -403,6 +636,14 @@ jobs:
           echo "count = $count" | tee -a "$REPORT"
           [ "$count" = "1" ] || { echo "FAIL: expected exactly 1, got $count"; fail=1; } >> "$REPORT"
 
+          if [ -f smali_out/com/android/internal/util/AttestationHooks.smali ]; then
+            echo | tee -a "$REPORT"
+            echo "== 5b. AttestationHooks present exactly once ==" | tee -a "$REPORT"
+            acount=$(grep -c '^Lcom/android/internal/util/AttestationHooks;$' verify/all_classes.txt || true)
+            echo "count = $acount" | tee -a "$REPORT"
+            [ "$acount" = "1" ] || { echo "FAIL: expected exactly 1, got $acount"; fail=1; } >> "$REPORT"
+          fi
+
           echo | tee -a "$REPORT"
           echo "== 6. Hook review: full newApplication method bodies ==" | tee -a "$REPORT"
           INSTR=verify/smali_recheck/android/app/Instrumentation.smali
@@ -412,27 +653,62 @@ jobs:
               'newApplication(Ljava/lang/Class;Landroid/content/Context;)Landroid/app/Application;'
             do
               echo "--- $sig ---" | tee -a "$REPORT"
-              awk -v sig="$sig" '
+              method_body=$(awk -v sig="$sig" '
                 index($0, sig) { found=1 }
                 found { print }
                 found && /\.end method/ { exit }
-              ' "$INSTR" | tee -a "$REPORT"
-              hits=$(awk -v sig="$sig" '
-                index($0, sig) { found=1 }
-                found { print }
-                found && /\.end method/ { exit }
-              ' "$INSTR" | grep -c 'PixelPropsUtils;->setProps')
+              ' "$INSTR")
+              echo "$method_body" | tee -a "$REPORT"
+              hits=$(echo "$method_body" | grep -c 'PixelPropsUtils;->setProps')
               if [ "$hits" = "1" ]; then
                 echo "OK: exactly one setProps call in this method" | tee -a "$REPORT"
               else
                 echo "FAIL: expected exactly 1 setProps call in this method, found $hits" | tee -a "$REPORT"
                 fail=1
               fi
+              if [ -f smali_out/com/android/internal/util/AttestationHooks.smali ]; then
+                ahits=$(echo "$method_body" | grep -c 'AttestationHooks;->initApplicationBeforeOnCreate')
+                if [ "$ahits" = "1" ]; then
+                  echo "OK: exactly one AttestationHooks call in this method" | tee -a "$REPORT"
+                else
+                  echo "FAIL: expected exactly 1 AttestationHooks call in this method, found $ahits" | tee -a "$REPORT"
+                  fail=1
+                fi
+              fi
               echo | tee -a "$REPORT"
             done
           else
             echo "FAIL: Instrumentation.smali not found in recheck output" | tee -a "$REPORT"
             fail=1
+          fi
+
+          if [ -n "$ATTEST_CLASS_REL_PATH" ]; then
+            echo "== 7. Hook review: engineGetCertificateChain ==" | tee -a "$REPORT"
+            if [ "$ATTEST_SAME_DEX" = "1" ]; then
+              ATTEST_FILE="verify/smali_recheck/$ATTEST_CLASS_REL_PATH"
+            else
+              ATTEST_FILE="verify/smali_recheck2/$ATTEST_CLASS_REL_PATH"
+            fi
+            if [ -f "$ATTEST_FILE" ]; then
+              sig='engineGetCertificateChain(Ljava/lang/String;)[Ljava/security/cert/Certificate;'
+              method_body=$(awk -v sig="$sig" '
+                index($0, sig) { found=1 }
+                found { print }
+                found && /\.end method/ { exit }
+              ' "$ATTEST_FILE")
+              echo "$method_body" | tee -a "$REPORT"
+              hits=$(echo "$method_body" | grep -c 'AttestationHooks;->onEngineGetCertificateChain')
+              if [ "$hits" = "1" ]; then
+                echo "OK: exactly one onEngineGetCertificateChain call in this method" | tee -a "$REPORT"
+              else
+                echo "FAIL: expected exactly 1 onEngineGetCertificateChain call, found $hits" | tee -a "$REPORT"
+                fail=1
+              fi
+            else
+              echo "FAIL: $ATTEST_CLASS_REL_PATH not found in recheck output" | tee -a "$REPORT"
+              fail=1
+            fi
+            echo | tee -a "$REPORT"
           fi
 
           echo "== Summary ==" | tee -a "$REPORT"
