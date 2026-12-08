@@ -532,12 +532,16 @@ jobs:
           if "AttestationHooks;->onEngineGetCertificateChain" in body:
               print("  = already patched")
           else:
-              # Insert right after the .locals line, which is always the first
-              # statement of a smali method body, so this runs before any of the
-              # method's own code (including before it reads its parameters).
-              lm = re.search(r"\.locals \d+\n", body)
+              # Insert right after the .locals/.registers line, which is always
+              # the first statement of a smali method body, so this runs before
+              # any of the method's own code. baksmali's default output format
+              # uses ".registers N" (total registers); ".locals N" only appears
+              # with -l/--use-locals, which this workflow doesn't pass. The call
+              # itself takes no arguments, so it needs no register of its own
+              # and is safe to insert regardless of which directive is present.
+              lm = re.search(r"\.(?:locals|registers) \d+\n", body)
               if not lm:
-                  sys.exit("No .locals line found in engineGetCertificateChain; needs manual review.")
+                  sys.exit("No .locals/.registers line found in engineGetCertificateChain; needs manual review.")
               new_body = body[: lm.end()] + "\n" + CALL + body[lm.end():]
               src = src.replace(body, new_body, 1)
               open(path, "w", encoding="utf-8").write(src)
